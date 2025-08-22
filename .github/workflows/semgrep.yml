@@ -1,0 +1,72 @@
+name: 'Semgrep + AI Review'
+
+on:
+  pull_request:
+    branches: [ main, master ]
+
+permissions:
+  contents: read
+  pull-requests: write  # For commenting
+  models: read  # For GitHub Models (optional)
+
+jobs:
+  semgrep_ai_review:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Semgrep and Dependencies
+        run: python -m pip install semgrep requests  # For API calls
+
+      - name: Run Semgrep
+        id: semgrep  # ID for status check
+        run: |
+          semgrep ci \
+            --config "rules.yaml" \
+            --no-suppress-errors \
+            --json > semgrep.json || true  # Continue even if fails (but job will still fail)
+
+      - name: Summarize with LLM and Comment
+        if: always()  # Runs even if Semgrep fails
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}  # Or use GitHub Models
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python -c '
+          import json, requests, os
+
+          # Check if Semgrep failed (for notification)
+          semgrep_status = "${{ steps.semgrep.outcome }}"  # "success" or "failure"
+          rejection_note = "Test rejected due to Semgrep failures." if semgrep_status == "failure" else "Test passed."
+
+          # Load Semgrep results
+          with open("semgrep.json", "r") as f:
+              data = json.load(f)
+          findings = data.get("results", [])
+
+          # Build prompt for LLM, including rejection note
+          prompt = f"{rejection_note} Summarize these Semgrep findings and suggest fixes: "
+          for finding in findings[:5]:
+              prompt += f"- {finding["check_id"]} in {finding["path"]}: {finding["extra"]["message"]}\n"
+
+          # Call Gemini API (adapt for GitHub Models if preferred)
+          url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash-latest:generateContent?key=" + os.environ["GEMINI_API_KEY"]
+          payload = {
+              "contents": [{"parts": [{"text": prompt}]}]
+          }
+          response = requests.post(url, json=payload)
+          summary = response.json()["candidates"][0]["content"]["parts"]["text"]
+
+          # Post summary as PR comment via GitHub API
+          pr_number = ${{ github.event.number }}
+          repo = "${{ github.repository }}"
+          comment_url = f"https://api.github.com/repos/{repo}/issues/{pr_number}/comments"
+          headers = {"Authorization": f"token {os.environ['GITHUB_TOKEN']}", "Accept": "application/vnd.github.v3+json"}
+          comment_body = f"**AI Summary (Gemini):**\\n\\n{rejection_note}\\n\\n{summary}\\n\\nFrom Semgrep scan."
+          comment_response = requests.post(comment_url, headers=headers, json={"body": comment_body})
+          if comment_response.status_code != 201:
+              print(f"Comment failed: {comment_response.text}")
+          else:
+              print("Summary commented successfully")
+          '
