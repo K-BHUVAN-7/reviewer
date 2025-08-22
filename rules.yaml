@@ -1,0 +1,9 @@
+rules:
+  - id: no-components-in-core
+    languages: [typescript]
+    message: "❌ Angular project structure violation: Components should not be in the `_core/` directory."
+    severity: ERROR
+    paths:
+      include:
+        - "src/app/_core/**/*.component.ts"
+    pattern-regex: "\\A"
