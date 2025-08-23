@@ -7,3 +7,38 @@ rules:
       include:
         - "src/app/_core/**/*.component.ts"
     pattern-regex: "\\A"
+    
+  - id: no-hardcoded-secrets
+    languages: [typescript, javascript]
+    message: "🔒 Potential hardcoded secret detected"
+    severity: ERROR
+    pattern-either:
+      - pattern: |
+          const $VAR = "$VALUE"
+      - pattern: |
+          let $VAR = "$VALUE" 
+    pattern-where-python: |
+      import re
+      re.match(r'.*(password|secret|key|token).*', vars["VAR"], re.IGNORECASE) and len(vars["VALUE"]) > 8
+      
+  - id: console-log-in-production
+    languages: [typescript, javascript]
+    message: "🚫 Console.log statements should not be in production code"
+    severity: WARNING
+    pattern: console.log(...)
+    paths:
+      exclude:
+        - "**/*.spec.ts"
+        - "**/*.test.ts"
+        
+  - id: no-any-type
+    languages: [typescript]
+    message: "⚠️ Avoid using 'any' type - use specific types instead"
+    severity: WARNING
+    pattern-either:
+      - pattern: |
+          let $VAR: any
+      - pattern: |
+          const $VAR: any
+      - pattern: |
+          function $FUNC(...): any
