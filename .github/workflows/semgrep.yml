@@ -6,8 +6,8 @@ on:
 
 permissions:
   contents: read
-  pull-requests: write  # For commenting
-  models: read  # For GitHub Models (optional)
+  pull-requests: write
+  models: read
 
 jobs:
   semgrep_ai_review:
@@ -16,76 +16,134 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Semgrep and Dependencies
-        run: python -m pip install semgrep requests  # For API calls
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install semgrep requests
 
       - name: Run Semgrep
-        id: semgrep  # ID for status check
+        id: semgrep
         run: |
           semgrep ci \
             --config "rules.yaml" \
             --no-suppress-errors \
-            --json > semgrep.json || true  # Continue even if fails (but job will still fail)
+            --json > semgrep.json || true
 
       - name: Summarize with LLM and Comment
-  if: always()  # Runs even if Semgrep fails
-  env:
-    GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}  # Or use GitHub Models
-    GITHUB_TOKEN: ${{ github.token }}
-  run: |
-    python -c '
-    import json, requests, os
+        if: always()
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          cat > ai_summary.py << 'EOF'
+          import json
+          import requests
+          import os
+          import sys
 
-    # Check if Semgrep failed (for notification)
-    semgrep_status = "${{ steps.semgrep.outcome }}"  # "success" or "failure"
-    rejection_note = "Test rejected due to Semgrep failures." if semgrep_status == "failure" else "Test passed."
+          def main():
+              # Check if Semgrep failed
+              semgrep_status = os.environ.get('SEMGREP_STATUS', 'unknown')
+              rejection_note = 'Test rejected due to Semgrep failures.' if semgrep_status == 'failure' else 'Test passed.'
 
-    # Load Semgrep results safely
-    with open("semgrep.json", "r") as f:
-        data = json.load(f)
-    findings = data.get("results", [])  # Safe dict access
+              # Load Semgrep results safely
+              try:
+                  with open('semgrep.json', 'r') as f:
+                      data = json.load(f)
+              except (FileNotFoundError, json.JSONDecodeError) as e:
+                  print(f"Error loading Semgrep results: {e}")
+                  data = {'results': []}
+                  
+              findings = data.get('results', [])
+              findings_count = len(findings)
 
-    # Build prompt for LLM, including rejection note
-    prompt = f"{rejection_note} Summarize these Semgrep findings and suggest fixes: "
-    for finding in findings[:5]:  # Loop over list with integer indexing
-        # Safe dict access for each finding
-        check_id = finding.get("check_id", "Unknown")
-        path = finding.get("path", "Unknown")
-        message = finding.get("extra", {}).get("message", "No message")
-        prompt += f"- {check_id} in {path}: {message}\n"
+              # Build prompt for LLM
+              if findings:
+                  prompt = f"{rejection_note} Summarize these Semgrep findings and suggest fixes:\n"
+                  for i, finding in enumerate(findings[:5]):
+                      check_id = finding.get('check_id', 'Unknown')
+                      path = finding.get('path', 'Unknown')
+                      message = finding.get('extra', {}).get('message', 'No message')
+                      prompt += f"- {check_id} in {path}: {message}\n"
+              else:
+                  prompt = f"{rejection_note} No Semgrep findings detected. Code appears to follow the configured rules."
 
-    # Call Gemini API
-    url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash-latest:generateContent?key=" + os.environ["GEMINI_API_KEY"]
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}]
-    }
-    response = requests.post(url, json=payload)
-    
-    # Safer response parsing with checks
-    try:
-        response_json = response.json()
-        candidates = response_json.get("candidates", [])
-        if not candidates or not isinstance(candidates, list) or len(candidates) == 0:
-            raise ValueError("No candidates in response")
-        content = candidates[0].get("content", {})
-        parts = content.get("parts", [])
-        if not parts or not isinstance(parts, list) or len(parts) == 0:
-            raise ValueError("No parts in content")
-        summary = parts.get("text", "No summary generated")
-    except Exception as e:
-        summary = f"Error generating summary: {str(e)}"
+              # Call Gemini API
+              try:
+                  api_key = os.environ['GEMINI_API_KEY']
+                  url = f'https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash-latest:generateContent?key={api_key}'
+                  payload = {
+                      'contents': [{
+                          'parts': [{'text': prompt}]
+                      }]
+                  }
+                  
+                  response = requests.post(url, json=payload, timeout=30)
+                  response.raise_for_status()
+                  response_json = response.json()
+                  
+                  candidates = response_json.get('candidates', [])
+                  if not candidates:
+                      raise ValueError('No candidates in response')
+                      
+                  content = candidates[0].get('content', {})
+                  parts = content.get('parts', [])
+                  if not parts:
+                      raise ValueError('No parts in content')
+                      
+                  summary = parts[0].get('text', 'No summary generated')
+                  
+              except Exception as e:
+                  summary = f'Error generating AI summary: {str(e)}'
+                  print(f"AI API Error: {e}")
 
-    # Post summary as PR comment via GitHub API
-    pr_number = ${{ github.event.number }}
-    repo = "${{ github.repository }}"
-    comment_url = f"https://api.github.com/repos/{repo}/issues/{pr_number}/comments"
-    headers = {"Authorization": f"token {os.environ['GITHUB_TOKEN']}", "Accept": "application/vnd.github.v3+json"}
-    comment_body = f"**AI Summary (Gemini):**\\n\\n{rejection_note}\\n\\n{summary}\\n\\nFrom Semgrep scan."
-    comment_response = requests.post(comment_url, headers=headers, json={"body": comment_body})
-    if comment_response.status_code != 201:
-        print(f"Comment failed: {comment_response.text}")
-    else:
-        print("Summary commented successfully")
-    '
+              # Post summary as PR comment
+              try:
+                  pr_number = os.environ['PR_NUMBER']
+                  repo = os.environ['REPO']
+                  comment_url = f'https://api.github.com/repos/{repo}/issues/{pr_number}/comments'
+                  
+                  github_token = os.environ['GITHUB_TOKEN']
+                  headers = {
+                      'Authorization': f'token {github_token}', 
+                      'Accept': 'application/vnd.github.v3+json'
+                  }
+                  
+                  comment_body = f"""**🤖 AI Code Review Summary**
 
-          '
+**Status:** {rejection_note}
+**Findings:** {findings_count} issues detected
+
+{summary}
+
+---
+*Generated by Semgrep + AI Review*"""
+
+                  comment_response = requests.post(
+                      comment_url, 
+                      headers=headers, 
+                      json={'body': comment_body}, 
+                      timeout=30
+                  )
+                  comment_response.raise_for_status()
+                  print('✅ AI summary commented successfully')
+                  
+              except Exception as e:
+                  print(f'❌ Comment failed: {str(e)}')
+                  
+              # Set exit code based on findings
+              if findings and semgrep_status == 'failure':
+                  print(f"::error::Semgrep found {findings_count} issues")
+                  sys.exit(1)
+              else:
+                  print(f"::notice::Semgrep scan completed with {findings_count} findings")
+
+          if __name__ == '__main__':
+              main()
+          EOF
+
+          # Run the Python script with environment variables
+          SEMGREP_STATUS="${{ steps.semgrep.outcome }}" \
+          PR_NUMBER="${{ github.event.number }}" \
+          REPO="${{ github.repository }}" \
+          python ai_summary.py
